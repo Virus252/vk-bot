@@ -6,20 +6,20 @@ from database import db
 from parsers import parse_profile_text, parse_tower_messages, PROFILE_PARSERS
 from classes import check_class_eligibility, format_diff, format_tower_report
 from sets import format_category, SET_CATEGORIES
-from escrow import parse_items_from_text, format_lot_display, get_user_rating_display
+from escrow import (parse_items_from_text, format_lot_display, get_user_rating_display,
+                    parse_transfer_message, extract_transferred_items,
+                    parse_payment_message, parse_quick_deal_args, is_sale_message)
 from utils import (check_rate_limit, validate_note_text, is_bot_mentioned,
                    extract_command, increment_metric)
 from config import (MAX_NOTE_LENGTH, MAX_GLOBAL_NOTES, MAX_FWD_MESSAGES,
                     MAX_TEXT_LENGTH, STATUS_WAIT_TIMEOUT, NOTES_PER_PAGE,
                     ROLE_HIERARCHY, ROLE_NAMES_RU, ROLE_NAMES_FROM_RU,
-                    BOT_OWNER_ID, MUTE_ALLOWED_ROLES, DEFAULT_MUTE_DURATION)
+                    BOT_OWNER_ID, MUTE_ALLOWED_ROLES, DEFAULT_MUTE_DURATION,
+                    TRADE_CHAT_ID, AUTO_LOT_ENABLED)
 
 logger = logging.getLogger(__name__)
 
 
-# ==========================================
-# ОТПРАВКА СООБЩЕНИЯ (синхронная!)
-# ==========================================
 def send_message(vk, peer_id: int, text: str):
     try:
         vk.messages.send(peer_id=peer_id, message=text, random_id=0)
@@ -29,11 +29,7 @@ def send_message(vk, peer_id: int, text: str):
         increment_metric("send_errors")
 
 
-# ==========================================
-# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
-# ==========================================
 def resolve_user_id(vk, raw: str):
-    """Определение ID пользователя: число, @ник, ник, ссылка, [id123|Имя]"""
     raw = (raw or "").strip()
     if not raw:
         return None, "❌ Не указан пользователь"
@@ -74,7 +70,6 @@ def resolve_user_id(vk, raw: str):
 
 
 def get_display_name(vk, user_id: int) -> str:
-    """Красивое имя пользователя"""
     try:
         info = vk.users.get(user_ids=user_id, fields=['screen_name'])[0]
         screen = info.get('screen_name')
@@ -97,9 +92,6 @@ def format_duration(seconds: int) -> str:
     return f"{seconds} сек."
 
 
-# ==========================================
-# ОБРАБОТКА СООБЩЕНИЙ
-# ==========================================
 async def handle_message(event, vk):
     msg = event.object.get('message', {})
     text = (msg.get('text') or '').strip()
@@ -121,13 +113,48 @@ async def handle_message(event, vk):
     await db.cleanup_waiting_states()
 
     # ==========================================
+    # АВТОЗАПИСЬ ЛОТОВ ИЗ ТОРГОВОГО ЧАТА
+    # ==========================================
+    if (is_chat and peer_id == TRADE_CHAT_ID and TRADE_CHAT_ID != 0
+            and AUTO_LOT_ENABLED and not text.startswith("/")):
+
+        user_autolot = await db.get_user_autolot_setting(from_id)
+
+        if user_autolot:
+            if not msg.get('fwd_messages'):
+                lot_data = is_sale_message(text)
+
+                if lot_data:
+                    lot_id = await db.create_lot(
+                        seller_id=from_id,
+                        item_name=lot_data['item_name'],
+                        item_level=lot_data['item_level'],
+                        item_stats=lot_data['item_stats'],
+                        price=lot_data['price']
+                    )
+
+                    try:
+                        vk.messages.send(
+                            peer_id=from_id,
+                            message=(f"✅ Ваш лот #{lot_id} автоматически добавлен на рынок!\n\n"
+                                     f"📦 {format_lot_display({'item_name': lot_data['item_name'], 'item_level': lot_data['item_level'], 'item_stats': lot_data['item_stats'], 'price': lot_data['price']})}\n\n"
+                                     f"💡 Чтобы удалить: /удалить_лот {lot_id}\n"
+                                     f"💡 Чтобы отключить автолот: /автолот off"),
+                            random_id=0
+                        )
+                    except Exception as e:
+                        logger.error(f"Не удалось отправить ЛС пользователю {from_id}: {e}")
+
+                    increment_metric("auto_lots_created")
+
+    # ==========================================
     # 1. Ответ игрового бота на "Статус"
     # ==========================================
     if is_chat:
         wait_info = await db.get_and_remove_waiting_status(peer_id)
         if wait_info and (time.time() - wait_info["timestamp"]) < STATUS_WAIT_TIMEOUT:
-            has_level = any(p.key == "level" and p.pattern.search(text) for p in PROFILE_PARSERS)
-            has_stats = any(p.key in ["strength", "hp"] and p.pattern.search(text) for p in PROFILE_PARSERS)
+            has_level = any(p.key == "level" and any(pat.search(text) for pat in p.patterns) for p in PROFILE_PARSERS)
+            has_stats = any(p.key in ["strength", "hp"] and any(pat.search(text) for pat in p.patterns) for p in PROFILE_PARSERS)
 
             if has_level and has_stats:
                 time_match = re.search(r'(\d{2}\.\d{2}\.\d{4}\s+\d{2}:\d{2})', text)
@@ -164,6 +191,166 @@ async def handle_message(event, vk):
     fwd = msg.get('fwd_messages', [])
     if fwd:
         fwd_text = "\n".join(m.get('text', '') for m in fwd[:MAX_FWD_MESSAGES])
+
+        # === Автоподтверждение передачи предмета ===
+        transfer_recipient = parse_transfer_message(fwd_text)
+        if transfer_recipient:
+            active_deals = await db.get_active_deals_for_seller(from_id)
+
+            if active_deals:
+                buyer_ids = [deal['buyer_id'] for deal in active_deals]
+                buyer_names = {}
+
+                try:
+                    users_info = vk.users.get(user_ids=buyer_ids, fields=['screen_name'])
+                    for u in users_info:
+                        uid = u['id']
+                        full_name = f"{u['first_name']} {u['last_name']}".strip()
+                        screen = u.get('screen_name')
+                        buyer_names[uid] = {
+                            'full_name': full_name.lower(),
+                            'screen_name': screen.lower() if screen else '',
+                            'display_name': f"@{screen}" if screen else full_name
+                        }
+                except Exception as e:
+                    logger.error(f"Ошибка получения имён покупателей: {e}")
+
+                matched_deal = None
+                for deal in active_deals:
+                    buyer_info = buyer_names.get(deal['buyer_id'])
+                    if not buyer_info:
+                        continue
+
+                    recipient_lower = transfer_recipient.lower()
+                    if (recipient_lower == buyer_info['full_name'] or
+                        recipient_lower == buyer_info['screen_name'] or
+                        recipient_lower in buyer_info['full_name'] or
+                        buyer_info['full_name'] in recipient_lower):
+                        matched_deal = deal
+                        break
+
+                if matched_deal:
+                    deal_id = matched_deal['id']
+                    deal_status = matched_deal['status']
+
+                    if deal_status == 'accepted':
+                        await db.update_deal_status(deal_id, 'transferred')
+                        items = extract_transferred_items(fwd_text)
+                        items_text = "\n".join(f"• {item}" for item in items[:5])
+                        if len(items) > 5:
+                            items_text += f"\n…и ещё {len(items) - 5} предметов"
+
+                        msg_text = (
+                            f"✅ Автоматическое подтверждение передачи!\n\n"
+                            f"📦 Сделка #{deal_id}\n"
+                            f"👤 Получатель: {buyer_names[matched_deal['buyer_id']]['display_name']}\n\n"
+                        )
+                        if items_text:
+                            msg_text += f"📋 Переданные предметы:\n{items_text}\n\n"
+                        msg_text += (
+                            f"⏳ Ожидается оплата от покупателя: /оплатить {deal_id}\n"
+                            f"💡 Или покупатель может переслать сообщение об оплате"
+                        )
+                        send_message(vk, peer_id, msg_text)
+                        increment_metric("auto_transfer_confirmed")
+
+                    elif deal_status == 'paid':
+                        await db.update_deal_status(deal_id, 'completed')
+                        await db.update_user_rating(matched_deal['seller_id'], True)
+                        await db.update_user_rating(matched_deal['buyer_id'], True)
+                        send_message(vk, peer_id,
+                                     f"🎉 Сделка #{deal_id} автоматически завершена!\n"
+                                     f"✅ Товар передан\n"
+                                     f"✅ Оплата получена\n"
+                                     f"🏆 Рейтинг обоих участников обновлён")
+                        increment_metric("auto_deal_completed")
+
+        # === Автоподтверждение оплаты ===
+        payment_info = parse_payment_message(fwd_text)
+        if payment_info:
+            active_deals = await db.get_active_deals_for_buyer(from_id)
+
+            if active_deals:
+                seller_ids = [deal['seller_id'] for deal in active_deals]
+                seller_names = {}
+
+                try:
+                    users_info = vk.users.get(user_ids=seller_ids, fields=['screen_name'])
+                    for u in users_info:
+                        uid = u['id']
+                        full_name = f"{u['first_name']} {u['last_name']}".strip()
+                        screen = u.get('screen_name')
+                        seller_names[uid] = {
+                            'full_name': full_name.lower(),
+                            'screen_name': screen.lower() if screen else '',
+                            'display_name': f"@{screen}" if screen else full_name
+                        }
+                except Exception as e:
+                    logger.error(f"Ошибка получения имён продавцов: {e}")
+
+                matched_deal = None
+                matched_price = 0
+
+                for deal in active_deals:
+                    seller_info = seller_names.get(deal['seller_id'])
+                    if not seller_info:
+                        continue
+
+                    recipient_lower = payment_info['recipient'].lower()
+                    name_matches = (
+                        recipient_lower == seller_info['full_name'] or
+                        recipient_lower == seller_info['screen_name'] or
+                        recipient_lower in seller_info['full_name'] or
+                        seller_info['full_name'] in recipient_lower
+                    )
+
+                    if not name_matches:
+                        continue
+
+                    deal_price = await db.get_deal_total_price(deal['id'])
+                    if deal_price > 0 and payment_info['amount'] == deal_price:
+                        matched_deal = deal
+                        matched_price = deal_price
+                        break
+                    elif deal_price > 0 and payment_info['amount'] != deal_price:
+                        price_str = f"{deal_price // 1000}к 🔮" if deal_price >= 1000 else f"{deal_price} 🔮"
+                        sent_str = f"{payment_info['amount'] // 1000}к 🔮" if payment_info['amount'] >= 1000 else f"{payment_info['amount']} 🔮"
+                        send_message(vk, peer_id,
+                                     f"⚠️ Обнаружена попытка оплаты сделки #{deal['id']}, но сумма не совпадает!\n\n"
+                                     f"💰 Ожидалось: {price_str}\n"
+                                     f"💸 Передано: {sent_str}\n\n"
+                                     f"💡 Проверьте сумму и попробуйте снова")
+                        return
+
+                if matched_deal:
+                    deal_id = matched_deal['id']
+                    deal_status = matched_deal['status']
+                    price_str = f"{matched_price // 1000}к 🔮" if matched_price >= 1000 else f"{matched_price} 🔮"
+
+                    if deal_status == 'transferred':
+                        await db.update_deal_status(deal_id, 'completed')
+                        await db.update_user_rating(matched_deal['seller_id'], True)
+                        await db.update_user_rating(matched_deal['buyer_id'], True)
+                        send_message(vk, peer_id,
+                                     f"🎉 Сделка #{deal_id} автоматически завершена!\n\n"
+                                     f"✅ Товар передан\n"
+                                     f"✅ Оплата получена: {price_str}\n"
+                                     f"👤 Продавец: {seller_names[matched_deal['seller_id']]['display_name']}\n\n"
+                                     f"🏆 Рейтинг обоих участников обновлён")
+                        increment_metric("auto_deal_completed")
+
+                    elif deal_status in ['pending', 'accepted']:
+                        await db.update_deal_status(deal_id, 'paid')
+                        send_message(vk, peer_id,
+                                     f"✅ Автоматическое подтверждение оплаты!\n\n"
+                                     f"📦 Сделка #{deal_id}\n"
+                                     f"💰 Сумма: {price_str}\n"
+                                     f"👤 Продавец: {seller_names[matched_deal['seller_id']]['display_name']}\n\n"
+                                     f"⏳ Ожидается передача товара от продавца\n"
+                                     f"💡 Продавец может переслать сообщение от игрового бота о передаче")
+                        increment_metric("auto_payment_confirmed")
+
+        # === Остальная логика пересланных сообщений ===
         is_tower = bool(re.search(
             r'(Вам выпало:|Камень|Древесина|Осталось ядер|Вскрыто ядер|Башня|Предел|Очки предела)',
             fwd_text))
@@ -262,6 +449,10 @@ async def handle_message(event, vk):
 
     # Команды гаранта
     is_sell_cmd = cmd in ["/продажа", "/sell", "/продать"]
+    is_deal_cmd = cmd in ["/сделка", "/deal", "/быстраясделка"]
+    is_cancel_cmd = cmd in ["/отмена", "/cancel", "/отменить"]
+    is_autolot_cmd = cmd in ["/автолот", "/autolot", "/автолоты"]
+    is_remove_lot_cmd = cmd in ["/удалить_лот", "/removelot", "/убрать_лот"]
     is_lots_cmd = cmd in ["/лоты", "/lots", "/товары", "/лот"]
     is_buy_cmd = cmd in ["/купить", "/buy"]
     is_inspect_cmd = cmd in ["/осмотр", "/inspect", "/профиль"]
@@ -606,9 +797,127 @@ async def handle_message(event, vk):
         send_message(vk, peer_id, resp)
         increment_metric("lots_created")
 
+    elif is_deal_cmd:
+        if not full_args:
+            send_message(vk, peer_id,
+                         "❌ Использование: /сделка [@ник или id] [предмет] [цена]\n\n"
+                         "Примеры:\n"
+                         "• /сделка @wodyano1 Меч +15 700к\n"
+                         "• /сделка @wodyano1 Меч +15 [💙1508] 700к 🔮\n"
+                         "• /сделка 123456789 Мантия Тайн +15 700к\n\n"
+                         "💡 Сделка создаётся сразу активной — не нужно /принять")
+            return
+
+        parsed = parse_quick_deal_args(full_args)
+        if not parsed:
+            send_message(vk, peer_id,
+                         "❌ Не удалось распознать формат.\n\n"
+                         "Используйте: /сделка @ник предмет цена\n"
+                         "Пример: /сделка @wodyano1 Меч +15 700к")
+            return
+
+        buyer_id, err = resolve_user_id(vk, parsed['target'])
+        if err:
+            send_message(vk, peer_id, err)
+            return
+
+        if buyer_id == from_id:
+            send_message(vk, peer_id, "❌ Нельзя создать сделку с самим собой")
+            return
+
+        result = await db.create_quick_deal(
+            seller_id=from_id,
+            buyer_id=buyer_id,
+            item_name=parsed['item_name'],
+            item_level=parsed['item_level'],
+            item_stats=parsed['item_stats'],
+            price=parsed['price']
+        )
+
+        deal_id = result['deal_id']
+        price_str = f"{parsed['price'] // 1000}к 🔮" if parsed['price'] >= 1000 else f"{parsed['price']} 🔮"
+        buyer_name = get_display_name(vk, buyer_id)
+
+        msg = (f"🤝 Быстрая сделка #{deal_id} создана!\n\n"
+               f"📦 Товар: {parsed['item_full']}\n"
+               f"💰 Цена: {price_str}\n"
+               f"👤 Продавец: {get_display_name(vk, from_id)}\n"
+               f"👤 Покупатель: {buyer_name}\n\n"
+               f"⚡ Сделка уже активна — не нужно /принять!\n\n"
+               f"📋 Следующие шаги:\n"
+               f"• Продавец: передайте предмет и перешлите сообщение от игрового бота\n"
+               f"• Покупатель: передайте {price_str} и перешлите сообщение от игрового бота\n\n"
+               f"💡 /отмена {deal_id} — отменить сделку")
+        send_message(vk, peer_id, msg)
+        increment_metric("quick_deals_created")
+
+    elif is_cancel_cmd:
+        if not args:
+            send_message(vk, peer_id, "❌ Укажите ID сделки: /отмена [номер]")
+            return
+        try:
+            deal_id = int(args)
+        except ValueError:
+            send_message(vk, peer_id, "❌ ID сделки должен быть числом")
+            return
+
+        result = await db.cancel_deal(deal_id, from_id)
+
+        if not result['success']:
+            send_message(vk, peer_id, f"❌ {result['error']}")
+            return
+
+        send_message(vk, peer_id,
+                     f"✅ Сделка #{deal_id} отменена\n"
+                     f"💡 Лот возвращён в активное состояние")
+        increment_metric("deals_cancelled")
+
+    elif is_autolot_cmd:
+        if args.lower() in ["off", "выкл", "выключить", "0", "нет", "false"]:
+            await db.set_user_autolot_setting(from_id, False)
+            send_message(vk, peer_id,
+                         "🔕 Автолот отключён\n"
+                         "💡 Теперь ваши сообщения в торговом чате не будут автоматически добавляться на рынок\n"
+                         "💡 Используйте /продажа для ручного добавления\n"
+                         "💡 Чтобы включить снова: /автолот on")
+            increment_metric("autolot_disabled")
+        elif args.lower() in ["on", "вкл", "включить", "1", "да", "true", ""]:
+            await db.set_user_autolot_setting(from_id, True)
+            send_message(vk, peer_id,
+                         "🔔 Автолот включён\n"
+                         "💡 Ваши сообщения о продаже в торговом чате будут автоматически добавляться на рынок\n"
+                         "💡 Чтобы отключить: /автолот off")
+            increment_metric("autolot_enabled")
+        else:
+            current = await db.get_user_autolot_setting(from_id)
+            status = "🔔 ВКЛЮЧЁН" if current else "🔕 ВЫКЛЮЧЕН"
+            send_message(vk, peer_id,
+                         f"📋 Автолот: {status}\n\n"
+                         f"💡 /автолот on — включить\n"
+                         f"💡 /автолот off — отключить")
+
+    elif is_remove_lot_cmd:
+        if not args:
+            send_message(vk, peer_id, "❌ Укажите ID лота: /удалить_лот [номер]")
+            return
+        try:
+            lot_id = int(args)
+        except ValueError:
+            send_message(vk, peer_id, "❌ ID лота должен быть числом")
+            return
+
+        result = await db.cancel_lot(lot_id, from_id)
+
+        if not result['success']:
+            send_message(vk, peer_id, f"❌ {result['error']}")
+            return
+
+        send_message(vk, peer_id, f"✅ Лот #{lot_id} удалён с рынка")
+        increment_metric("lots_removed")
+
     elif is_lots_cmd:
-        # Проверяем, хочет ли пользователь увидеть конкретный лот по ID
-        if args:
+        # Вариант 1: /лот [ID]
+        if args and args.isdigit():
             try:
                 lot_id = int(args)
                 lot = await db.get_lot_by_id(lot_id)
@@ -617,7 +926,6 @@ async def handle_message(event, vk):
                     send_message(vk, peer_id, f"❌ Лот #{lot_id} не найден")
                     return
 
-                # Получаем имя продавца
                 try:
                     seller_info = vk.users.get(user_ids=lot['seller_id'], fields=['screen_name'])[0]
                     screen = seller_info.get('screen_name')
@@ -641,9 +949,37 @@ async def handle_message(event, vk):
                 increment_metric("lot_viewed")
                 return
             except ValueError:
-                pass  # Если не число, продолжаем обработку
+                pass
 
-        # Проверяем, хочет ли пользователь увидеть все лоты
+        # Вариант 2: /лоты @ник
+        if args and not args.lower() in ["все", "all", "чат", "рынок", "маркет"]:
+            target_id, err = resolve_user_id(vk, args)
+            if err:
+                send_message(vk, peer_id, err)
+                return
+
+            if target_id != from_id:
+                lots = await db.get_lots_by_seller(target_id)
+                if not lots:
+                    send_message(vk, peer_id, f"📭 У пользователя нет активных лотов")
+                    return
+
+                try:
+                    seller_info = vk.users.get(user_ids=target_id, fields=['screen_name'])[0]
+                    screen = seller_info.get('screen_name')
+                    seller_name = f"@{screen}" if screen else f"{seller_info['first_name']} {seller_info['last_name']}".strip()
+                except Exception:
+                    seller_name = f"ID: {target_id}"
+
+                msg = f"📦 Лоты продавца {seller_name} ({len(lots)}):\n\n"
+                for lot in lots:
+                    msg += f"🆔 {lot['id']} | {format_lot_display(lot)}\n"
+                msg += "\n💡 /лот [ID] — подробная информация\n💡 /купить [ID] — купить лот"
+                send_message(vk, peer_id, msg)
+                increment_metric("seller_lots_viewed")
+                return
+
+        # Вариант 3: /лоты все
         show_all = args.lower() in ["все", "all", "чат", "рынок", "маркет", ""]
 
         if show_all:
@@ -652,7 +988,6 @@ async def handle_message(event, vk):
                 send_message(vk, peer_id, "📭 На рынке сейчас нет активных лотов.")
                 return
 
-            # Получаем имена всех продавцов одним батч-запросом
             seller_ids = list(set(lot['seller_id'] for lot in lots))
             seller_names = {}
 
@@ -675,25 +1010,22 @@ async def handle_message(event, vk):
             msg = f"🛒 Все лоты на рынке ({len(lots)}):\n\n"
             for lot in lots:
                 price_str = f"{lot['price'] // 1000}к 🔮" if lot['price'] >= 1000 else f"{lot['price']} 🔮"
-
-                # Краткое описание: только название и цена
                 lot_line = f"🆔 {lot['id']} | 📦 {lot['item_name']} - {price_str}"
-
                 seller_name = seller_names.get(lot['seller_id'], f"ID: {lot['seller_id']}")
                 lot_line += f"\n   👤 {seller_name}\n"
-
                 msg += lot_line
 
             msg += "\n💡 /лот [ID] — подробная информация\n💡 /купить [ID] — купить лот"
             send_message(vk, peer_id, msg)
             increment_metric("market_viewed")
         else:
-            # Показываем только свои лоты
+            # Вариант 4: /лоты — свои лоты
             lots = await db.get_active_lots(from_id)
             if not lots:
                 send_message(vk, peer_id,
                              "📭 У вас нет активных лотов.\n\n"
                              "💡 /продажа [список] — выставить товары\n"
+                             "💡 /сделка @ник предмет цена — быстрая сделка\n"
                              "💡 /лоты все — посмотреть рынок")
                 return
             msg = "📦 Ваши активные лоты:\n\n"
@@ -865,16 +1197,16 @@ async def handle_message(event, vk):
     # ========== СПРАВКА ==========
     elif is_help_cmd:
         h = ("📖 Команды гильдии:\n"
-             "/добавить — внести запись (Капитан+)\n"
+             "/добавить [текст] — внести запись (Капитан+)\n"
              "/заметки — читать летопись (Все)\n"
-             "/удалить — удалить запись (Зам главы+)\n"
-             "/роль — назначить ранг (Глава)\n"
+             "/удалить [номер] — удалить запись (Зам главы+)\n"
+             "/роль [@ник или id] [ранг] — назначить ранг (Глава)\n"
              "/роли — посмотреть всех с ролями (Все)\n"
              "/мояроль — показать свой ранг\n"
              "/мут — заглушить пользователя (ответьте на сообщение)\n"
-             "/мут — заглушить вручную (Глава/Зам/Кардинал)\n"
+             "/мут [@ник или id] [причина] — заглушить вручную (Глава/Зам/Кардинал)\n"
              "/размут — снять заглушение (ответьте на сообщение)\n"
-             "/размут — снять заглушение вручную (Глава/Зам/Кардинал)\n\n"
+             "/размут [@ник или id] — снять заглушение вручную (Глава/Зам/Кардинал)\n\n"
              "🎖 Ранги: 👑 Глава → ⚔️ Зам → 📿 Кардинал → "
              "🛡️ Капитан → 🎖️ Лейтенант → 🪖 Рядовой\n\n"
              "🏰 Tower of Random:\n"
@@ -885,14 +1217,20 @@ async def handle_message(event, vk):
              "• /сетФиз, /сетМп, /сетХп, /сетМаг, /сетСт, /сетДеф\n\n"
              "🤝 Гарант сделок:\n"
              "• /продажа [список] — выставить товары\n"
+             "• /сделка @ник предмет цена — быстрая сделка (автопринятие)\n"
              "• /лоты — мои товары\n"
-             "• /лоты все — все лоты на рынке (кратко)\n"
+             "• /лоты все — все лоты на рынке\n"
+             "• /лоты @ник — лоты конкретного продавца\n"
              "• /лот [ID] — подробная информация о лоте\n"
              "• /купить [ID] — купить лот\n"
-             "• /осмотр — рейтинг пользователя\n"
+             "• /отмена [ID] — отменить сделку\n"
+             "• /автолот [on/off] — вкл/выкл автозапись лотов из торгового чата\n"
+             "• /удалить_лот [ID] — удалить свой лот с рынка\n"
+             "• /осмотр — рейтинг пользователя (ответ на сообщение)\n"
              "• /принять [ID] — согласиться на сделку\n"
              "• /передать [ID] — продавец подтверждает передачу\n"
-             "• /оплатить [ID] — покупатель подтверждает оплату\n\n"
+             "• /оплатить [ID] — покупатель подтверждает оплату\n"
+             "• 💡 Перешлите сообщение от игрового бота — автоподтверждение!\n\n"
              "💡 Все цены в ядрах 🔮")
         send_message(vk, peer_id, h)
         increment_metric("help_shown")

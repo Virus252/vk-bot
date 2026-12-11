@@ -8,6 +8,7 @@ import asyncio
 from config import VK_TOKEN, VK_GROUP_ID
 from database import db
 from handlers import handle_message
+from scheduler import init_scheduler
 
 logging.basicConfig(
     level=logging.INFO,
@@ -47,6 +48,11 @@ async def main():
     try:
         await db.init()
         await db.start_backup_scheduler()
+
+        # Запуск планировщика событий
+        event_scheduler = init_scheduler(vk)
+        await event_scheduler.start()
+
         logger.info("🤖 Бот запущен.")
 
         while True:
@@ -64,9 +70,10 @@ async def main():
         logger.critical(f"❌ Критическая ошибка: {e}", exc_info=True)
         sys.exit(1)
     finally:
+        if 'event_scheduler' in locals():
+            await event_scheduler.stop()
         await db.close()
 
 
 if __name__ == "__main__":
     asyncio.run(main())
-    

@@ -32,6 +32,7 @@ class Database:
                 )
             """)
 
+            # Таблица ролей пользователей
             await db.execute("""
                 CREATE TABLE IF NOT EXISTS user_roles (
                     user_id INTEGER PRIMARY KEY,
@@ -102,6 +103,14 @@ class Database:
                 )
             """)
 
+            # Таблица настроек автолота
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS autolot_settings (
+                    user_id INTEGER PRIMARY KEY,
+                    enabled INTEGER NOT NULL DEFAULT 1
+                )
+            """)
+
             await db.commit()
             await self._migrate_notes(db)
 
@@ -143,9 +152,6 @@ class Database:
             logger.error(f"Ошибка миграции заметок: {e}")
             await db.rollback()
 
-    # ==========================================
-    # БЭКАПЫ
-    # ==========================================
     async def start_backup_scheduler(self):
         self._backup_task = asyncio.create_task(self._backup_loop())
         logger.info(f"💾 Планировщик бэкапов запущен (интервал: {self.backup_interval}с)")
@@ -178,9 +184,7 @@ class Database:
         except Exception as e:
             logger.error(f"Ошибка создания бэкапа: {e}")
 
-    # ==========================================
-    # РОЛИ
-    # ==========================================
+
     async def get_user_role(self, user_id: int) -> str:
         async with aiosqlite.connect(self.db_path) as db:
             cursor = await db.execute(
@@ -205,9 +209,7 @@ class Database:
             rows = await cursor.fetchall()
             return [{"user_id": r[0], "role": r[1]} for r in rows]
 
-    # ==========================================
-    # ОБЩИЕ ЗАМЕТКИ
-    # ==========================================
+
     async def add_note_global(self, author_id: int, text: str, role: str) -> Union[Dict, str, None]:
         if len(text) > MAX_NOTE_LENGTH:
             return None
@@ -254,9 +256,7 @@ class Database:
             await db.commit()
             return cursor.rowcount > 0
 
-    # ==========================================
-    # ПРОФИЛИ
-    # ==========================================
+
     async def save_profile_snapshot(self, user_id: int, data: Dict, timestamp: str):
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute(
@@ -283,9 +283,7 @@ class Database:
             rows = await cursor.fetchall()
             return [{"data": json.loads(r[0]), "timestamp": r[1]} for r in rows]
 
-    # ==========================================
-    # ОЖИДАНИЕ СТАТУСА
-    # ==========================================
+
     async def add_waiting_status(self, peer_id: int, user_id: int):
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute(
@@ -314,9 +312,7 @@ class Database:
             )
             await db.commit()
 
-    # ==========================================
-    # ГАРАНТ: ЛОТЫ
-    # ==========================================
+
     async def create_lot(self, seller_id: int, item_name: str, item_level: str,
                          item_stats: str, price: int) -> int:
         async with aiosqlite.connect(self.db_path) as db:
@@ -348,7 +344,7 @@ class Database:
             ]
 
     async def get_all_active_lots(self) -> List[Dict]:
-        """Получение всех активных лотов на рынке"""
+        """Получение всех активных лотов на рынке (кратко)"""
         async with aiosqlite.connect(self.db_path) as db:
             cursor = await db.execute(
                 """SELECT id, seller_id, item_name, price
@@ -362,7 +358,7 @@ class Database:
             ]
 
     async def get_lot_by_id(self, lot_id: int) -> Optional[Dict]:
-        """Получение полного лота по ID"""
+        """Получение полного лота по ID (с характеристиками)"""
         async with aiosqlite.connect(self.db_path) as db:
             cursor = await db.execute("SELECT * FROM lots WHERE id = ?", (lot_id,))
             row = await cursor.fetchone()
@@ -382,9 +378,53 @@ class Database:
             )
             await db.commit()
 
-    # ==========================================
-    # ГАРАНТ: СДЕЛКИ
-    # ==========================================
+    async def get_lots_by_seller(self, seller_id: int) -> List[Dict]:
+        """Получение активных лотов конкретного продавца (для /лоты @ник)"""
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                """SELECT id, item_name, item_level, item_stats, price
+                   FROM lots
+                   WHERE seller_id = ? AND status = 'active'
+                   ORDER BY id DESC LIMIT 30""",
+                (seller_id,)
+            )
+            rows = await cursor.fetchall()
+            return [
+                {"id": r[0], "item_name": r[1], "item_level": r[2],
+                 "item_stats": r[3], "price": r[4]}
+                for r in rows
+            ]
+
+    async def cancel_lot(self, lot_id: int, user_id: int) -> Dict:
+        """Отмена лота (возврат в статус 'cancelled'). Только владелец может отменить."""
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                "SELECT * FROM lots WHERE id = ?", (lot_id,)
+            )
+            row = await cursor.fetchone()
+            if not row:
+                return {"success": False, "error": "Лот не найден"}
+
+            lot = {
+                "id": row[0], "deal_id": row[1], "seller_id": row[2],
+                "item_name": row[3], "status": row[7]
+            }
+
+            if lot['seller_id'] != user_id:
+                return {"success": False, "error": "Вы можете удалять только свои лоты"}
+
+            if lot['status'] != 'active':
+                return {"success": False, "error": f"Лот уже не активен (статус: {lot['status']})"}
+
+            await db.execute(
+                "UPDATE lots SET status = 'cancelled' WHERE id = ?",
+                (lot_id,)
+            )
+            await db.commit()
+
+            return {"success": True, "lot": lot}
+
+
     async def create_deal(self, seller_id: int, buyer_id: int) -> int:
         async with aiosqlite.connect(self.db_path) as db:
             cursor = await db.execute(
@@ -394,6 +434,32 @@ class Database:
             )
             await db.commit()
             return cursor.lastrowid
+
+    async def create_quick_deal(self, seller_id: int, buyer_id: int,
+                                 item_name: str, item_level: str,
+                                 item_stats: str, price: int) -> Dict:
+        """
+        Создание быстрой сделки одной командой.
+        Сделка сразу создаётся со статусом 'accepted' (автопринятие).
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                """INSERT INTO deals (seller_id, buyer_id, status, created_at)
+                   VALUES (?, ?, 'accepted', datetime('now', 'localtime'))""",
+                (seller_id, buyer_id)
+            )
+            deal_id = cursor.lastrowid
+
+            cursor = await db.execute(
+                """INSERT INTO lots (deal_id, seller_id, item_name, item_level,
+                                     item_stats, price, status, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 'in_deal', datetime('now', 'localtime'))""",
+                (deal_id, seller_id, item_name, item_level, item_stats, price)
+            )
+            lot_id = cursor.lastrowid
+
+            await db.commit()
+            return {"deal_id": deal_id, "lot_id": lot_id}
 
     async def get_deal_by_id(self, deal_id: int) -> Optional[Dict]:
         async with aiosqlite.connect(self.db_path) as db:
@@ -410,9 +476,81 @@ class Database:
             await db.execute("UPDATE deals SET status = ? WHERE id = ?", (status, deal_id))
             await db.commit()
 
-    # ==========================================
-    # ГАРАНТ: РЕЙТИНГИ
-    # ==========================================
+    async def get_active_deals_for_seller(self, seller_id: int) -> List[Dict]:
+        """Получение всех активных сделок продавца"""
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                """SELECT * FROM deals 
+                   WHERE seller_id = ? AND status IN ('pending', 'accepted')
+                   ORDER BY created_at DESC""",
+                (seller_id,)
+            )
+            rows = await cursor.fetchall()
+            return [
+                {"id": r[0], "seller_id": r[1], "buyer_id": r[2], "status": r[3]}
+                for r in rows
+            ]
+
+    async def get_active_deals_for_buyer(self, buyer_id: int) -> List[Dict]:
+        """Получение всех активных сделок покупателя"""
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                """SELECT * FROM deals 
+                   WHERE buyer_id = ? AND status IN ('pending', 'accepted', 'transferred')
+                   ORDER BY created_at DESC""",
+                (buyer_id,)
+            )
+            rows = await cursor.fetchall()
+            return [
+                {"id": r[0], "seller_id": r[1], "buyer_id": r[2], "status": r[3]}
+                for r in rows
+            ]
+
+    async def get_deal_total_price(self, deal_id: int) -> int:
+        """Получение общей стоимости сделки (сумма цен всех лотов)"""
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                "SELECT COALESCE(SUM(price), 0) FROM lots WHERE deal_id = ?",
+                (deal_id,)
+            )
+            row = await cursor.fetchone()
+            return row[0] if row else 0
+
+    async def cancel_deal(self, deal_id: int, user_id: int) -> Dict:
+        """
+        Отмена сделки. Возвращает лот в статус 'active'.
+        Может отменить только продавец или покупатель.
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                "SELECT * FROM deals WHERE id = ?", (deal_id,)
+            )
+            row = await cursor.fetchone()
+            if not row:
+                return {"success": False, "error": "Сделка не найдена"}
+
+            deal = {
+                "id": row[0], "seller_id": row[1], "buyer_id": row[2], "status": row[3]
+            }
+
+            if user_id not in [deal['seller_id'], deal['buyer_id']]:
+                return {"success": False, "error": "Вы не участвуете в этой сделке"}
+
+            if deal['status'] not in ['pending', 'accepted']:
+                return {"success": False,
+                        "error": f"Сделку в статусе '{deal['status']}' нельзя отменить"}
+
+            await db.execute(
+                "UPDATE lots SET deal_id = NULL, status = 'active' WHERE deal_id = ?",
+                (deal_id,)
+            )
+
+            await db.execute("DELETE FROM deals WHERE id = ?", (deal_id,))
+            await db.commit()
+
+            return {"success": True, "deal": deal}
+
+
     async def get_user_rating(self, user_id: int) -> Dict:
         async with aiosqlite.connect(self.db_path) as db:
             cursor = await db.execute(
@@ -439,6 +577,25 @@ class Database:
                    (user_id, total_deals, successful_deals, failed_deals, rating)
                    VALUES (?, ?, ?, ?, ?)""",
                 (user_id, new_total, new_success, new_failed, new_rating)
+            )
+            await db.commit()
+
+    async def get_user_autolot_setting(self, user_id: int) -> bool:
+        """Получение настройки автолота для пользователя (по умолчанию True)"""
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                "SELECT enabled FROM autolot_settings WHERE user_id = ?",
+                (user_id,)
+            )
+            row = await cursor.fetchone()
+            return bool(row[0]) if row else True  # По умолчанию включено
+
+    async def set_user_autolot_setting(self, user_id: int, enabled: bool):
+        """Установка настройки автолота для пользователя"""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "INSERT OR REPLACE INTO autolot_settings (user_id, enabled) VALUES (?, ?)",
+                (user_id, 1 if enabled else 0)
             )
             await db.commit()
 
