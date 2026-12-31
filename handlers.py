@@ -1,9 +1,12 @@
 import re
 import time
+import json
+import random
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from database import db
-from parsers import parse_profile_text, parse_tower_messages, PROFILE_PARSERS
+from parsers import (parse_profile_text, parse_tower_messages, PROFILE_PARSERS,
+                     normalize_text, has_level_in_text, has_stats_in_text)
 from classes import check_class_eligibility, format_diff, format_tower_report
 from sets import format_category, SET_CATEGORIES
 from escrow import (parse_items_from_text, format_lot_display, get_user_rating_display,
@@ -16,13 +19,22 @@ from config import (MAX_NOTE_LENGTH, MAX_GLOBAL_NOTES, MAX_FWD_MESSAGES,
                     ROLE_HIERARCHY, ROLE_NAMES_RU, ROLE_NAMES_FROM_RU,
                     BOT_OWNER_ID, MUTE_ALLOWED_ROLES, DEFAULT_MUTE_DURATION,
                     TRADE_CHAT_ID, AUTO_LOT_ENABLED)
+from scheduler import get_scheduler
+from typing import Dict
 
 logger = logging.getLogger(__name__)
 
 
-def send_message(vk, peer_id: int, text: str):
+def send_message(vk, peer_id: int, text: str, keyboard=None):
     try:
-        vk.messages.send(peer_id=peer_id, message=text, random_id=0)
+        params = {
+            "peer_id": peer_id,
+            "message": text,
+            "random_id": 0
+        }
+        if keyboard:
+            params["keyboard"] = json.dumps(keyboard, ensure_ascii=False)
+        vk.messages.send(**params)
         increment_metric("messages_sent")
     except Exception as e:
         logger.error(f"Ошибка отправки в {peer_id}: {e}")
@@ -82,6 +94,15 @@ def get_display_name(vk, user_id: int) -> str:
         return f"ID: {user_id}"
 
 
+def get_plain_name(vk, user_id: int) -> str:
+    """Имя пользователя БЕЗ тега (для брака и неактива)"""
+    try:
+        info = vk.users.get(user_ids=user_id)[0]
+        return f"{info.get('first_name', '')} {info.get('last_name', '')}".strip() or f"ID: {user_id}"
+    except Exception:
+        return f"ID: {user_id}"
+
+
 def format_duration(seconds: int) -> str:
     if seconds % 86400 == 0:
         return f"{seconds // 86400} дн."
@@ -92,6 +113,176 @@ def format_duration(seconds: int) -> str:
     return f"{seconds} сек."
 
 
+def format_time_ago(timestamp_iso: str) -> str:
+    """Форматирует время в 'сегодня', 'вчера', 'N дней назад' и т.д."""
+    try:
+        dt = datetime.fromisoformat(timestamp_iso)
+        now = datetime.now()
+        delta = now - dt
+        days = delta.days
+
+        if days < 0:
+            return "в будущем"
+        elif days == 0:
+            return "сегодня"
+        elif days == 1:
+            return "вчера"
+        elif days < 7:
+            return f"{days} дн. назад"
+        elif days < 30:
+            weeks = days // 7
+            return f"{weeks} нед. назад"
+        elif days < 365:
+            months = days // 30
+            return f"{months} мес. назад"
+        else:
+            years = days // 365
+            return f"{years} г. назад"
+    except Exception:
+        return "неизвестно"
+
+
+def create_marriage_keyboard(proposal_id: int) -> Dict:
+    """Создание inline-клавиатуры для предложения брака"""
+    return {
+        "one_time": False,
+        "inline": True,
+        "buttons": [
+            [
+                {
+                    "action": {
+                        "type": "callback",
+                        "label": "✅ Принять",
+                        "payload": json.dumps({"action": "marriage_accept", "proposal_id": proposal_id})
+                    },
+                    "color": "positive"
+                },
+                {
+                    "action": {
+                        "type": "callback",
+                        "label": "❌ Отклонить",
+                        "payload": json.dumps({"action": "marriage_reject", "proposal_id": proposal_id})
+                    },
+                    "color": "negative"
+                }
+            ]
+        ]
+    }
+
+
+# ==========================================
+# ОБРАБОТКА CALLBACK-КНОПОК (БРАК)
+# ==========================================
+async def handle_callback(event, vk):
+    """Обработка нажатий на callback-кнопки"""
+    try:
+        payload = json.loads(event.object.get('payload', '{}'))
+    except Exception:
+        payload = {}
+
+    action = payload.get('action')
+    user_id = event.object.get('user_id')
+    peer_id = event.object.get('peer_id')
+    event_id = event.object.get('event_id')
+
+    if action == 'marriage_accept':
+        proposal_id = payload.get('proposal_id')
+        proposal = await db.get_marriage_proposal(proposal_id)
+
+        if not proposal:
+            vk.messages.sendMessageEventAnswer(
+                event_id=event_id, user_id=user_id, peer_id=peer_id,
+                event_data=json.dumps({"type": "show_snackbar", "text": "❌ Предложение не найдено"})
+            )
+            return
+
+        if user_id != proposal['target_id']:
+            vk.messages.sendMessageEventAnswer(
+                event_id=event_id, user_id=user_id, peer_id=peer_id,
+                event_data=json.dumps({"type": "show_snackbar", "text": "❌ Это предложение не вам"})
+            )
+            return
+
+        if proposal['status'] != 'pending':
+            vk.messages.sendMessageEventAnswer(
+                event_id=event_id, user_id=user_id, peer_id=peer_id,
+                event_data=json.dumps({"type": "show_snackbar", "text": "❌ Предложение уже рассмотрено"})
+            )
+            return
+
+        my_marriage = await db.get_user_marriage(user_id)
+        proposer_marriage = await db.get_user_marriage(proposal['proposer_id'])
+
+        if my_marriage or proposer_marriage:
+            await db.update_proposal_status(proposal_id, 'rejected')
+            vk.messages.sendMessageEventAnswer(
+                event_id=event_id, user_id=user_id, peer_id=peer_id,
+                event_data=json.dumps({"type": "show_snackbar", "text": "❌ Кто-то уже в браке"})
+            )
+            return
+
+        await db.update_proposal_status(proposal_id, 'accepted')
+        success = await db.create_marriage(proposal['proposer_id'], user_id)
+
+        if success:
+            proposer_name = get_plain_name(vk, proposal['proposer_id'])
+            target_name = get_plain_name(vk, user_id)
+
+            vk.messages.sendMessageEventAnswer(
+                event_id=event_id, user_id=user_id, peer_id=peer_id,
+                event_data=json.dumps({"type": "show_snackbar", "text": "💍 Вы приняли предложение!"})
+            )
+
+            send_message(vk, peer_id,
+                         f"💍 Поздравляем!\n\n"
+                         f"{proposer_name} ❤️ {target_name}\n\n"
+                         f"Теперь вы официально в браке! 🎉")
+            increment_metric("marriages_created")
+        else:
+            vk.messages.sendMessageEventAnswer(
+                event_id=event_id, user_id=user_id, peer_id=peer_id,
+                event_data=json.dumps({"type": "show_snackbar", "text": "❌ Ошибка создания брака"})
+            )
+
+    elif action == 'marriage_reject':
+        proposal_id = payload.get('proposal_id')
+        proposal = await db.get_marriage_proposal(proposal_id)
+
+        if not proposal:
+            vk.messages.sendMessageEventAnswer(
+                event_id=event_id, user_id=user_id, peer_id=peer_id,
+                event_data=json.dumps({"type": "show_snackbar", "text": "❌ Предложение не найдено"})
+            )
+            return
+
+        if user_id != proposal['target_id']:
+            vk.messages.sendMessageEventAnswer(
+                event_id=event_id, user_id=user_id, peer_id=peer_id,
+                event_data=json.dumps({"type": "show_snackbar", "text": "❌ Это предложение не вам"})
+            )
+            return
+
+        if proposal['status'] != 'pending':
+            vk.messages.sendMessageEventAnswer(
+                event_id=event_id, user_id=user_id, peer_id=peer_id,
+                event_data=json.dumps({"type": "show_snackbar", "text": "❌ Предложение уже рассмотрено"})
+            )
+            return
+
+        await db.update_proposal_status(proposal_id, 'rejected')
+
+        vk.messages.sendMessageEventAnswer(
+            event_id=event_id, user_id=user_id, peer_id=peer_id,
+            event_data=json.dumps({"type": "show_snackbar", "text": "❌ Вы отклонили предложение"})
+        )
+
+        proposer_name = get_plain_name(vk, proposal['proposer_id'])
+        send_message(vk, peer_id, f"💔 {get_plain_name(vk, user_id)} отклонил(а) предложение от {proposer_name}")
+
+
+# ==========================================
+# ОБРАБОТКА СООБЩЕНИЙ
+# ==========================================
 async def handle_message(event, vk):
     msg = event.object.get('message', {})
     text = (msg.get('text') or '').strip()
@@ -120,32 +311,94 @@ async def handle_message(event, vk):
 
         user_autolot = await db.get_user_autolot_setting(from_id)
 
-        if user_autolot:
-            if not msg.get('fwd_messages'):
-                lot_data = is_sale_message(text)
+        if user_autolot and not msg.get('fwd_messages'):
+            lot_data = is_sale_message(text)
 
-                if lot_data:
-                    lot_id = await db.create_lot(
-                        seller_id=from_id,
-                        item_name=lot_data['item_name'],
-                        item_level=lot_data['item_level'],
-                        item_stats=lot_data['item_stats'],
-                        price=lot_data['price']
+            if lot_data:
+                lot_id = await db.create_lot(
+                    seller_id=from_id,
+                    item_name=lot_data['item_name'],
+                    item_level=lot_data['item_level'],
+                    item_stats=lot_data['item_stats'],
+                    price=lot_data['price']
+                )
+
+                try:
+                    vk.messages.send(
+                        peer_id=from_id,
+                        message=(f"✅ Ваш лот #{lot_id} автоматически добавлен на рынок!\n\n"
+                                 f"📦 {format_lot_display({'item_name': lot_data['item_name'], 'item_level': lot_data['item_level'], 'item_stats': lot_data['item_stats'], 'price': lot_data['price']})}\n\n"
+                                 f"💡 Чтобы удалить: /удалить_лот {lot_id}\n"
+                                 f"💡 Чтобы отключить автолот: /автолот off"),
+                        random_id=0
                     )
+                except Exception as e:
+                    logger.error(f"Не удалось отправить ЛС пользователю {from_id}: {e}")
 
-                    try:
-                        vk.messages.send(
-                            peer_id=from_id,
-                            message=(f"✅ Ваш лот #{lot_id} автоматически добавлен на рынок!\n\n"
-                                     f"📦 {format_lot_display({'item_name': lot_data['item_name'], 'item_level': lot_data['item_level'], 'item_stats': lot_data['item_stats'], 'price': lot_data['price']})}\n\n"
-                                     f"💡 Чтобы удалить: /удалить_лот {lot_id}\n"
-                                     f"💡 Чтобы отключить автолот: /автолот off"),
-                            random_id=0
-                        )
-                    except Exception as e:
-                        logger.error(f"Не удалось отправить ЛС пользователю {from_id}: {e}")
+                increment_metric("auto_lots_created")
 
-                    increment_metric("auto_lots_created")
+    # ==========================================
+    # КОМАНДЫ БЕЗ СЛЕША (БРАК, КУСЬ)
+    # ==========================================
+    text_lower = text.lower().strip()
+    reply_msg = msg.get('reply_message')
+
+    # БРАК — ответ на сообщение со словом "брак"
+    if text_lower == "брак" and reply_msg:
+        target_id = reply_msg.get('from_id')
+
+        if not target_id:
+            return
+
+        if target_id == from_id:
+            send_message(vk, peer_id, "❌ Нельзя жениться на себе!")
+            return
+
+        my_marriage = await db.get_user_marriage(from_id)
+        if my_marriage:
+            send_message(vk, peer_id, "❌ Вы уже состоите в браке!")
+            return
+
+        target_marriage = await db.get_user_marriage(target_id)
+        if target_marriage:
+            send_message(vk, peer_id, "❌ Этот пользователь уже состоит в браке!")
+            return
+
+        proposal_id = await db.create_marriage_proposal(from_id, target_id)
+
+        proposer_name = get_plain_name(vk, from_id)
+        target_name = get_plain_name(vk, target_id)
+
+        keyboard = create_marriage_keyboard(proposal_id)
+
+        send_message(vk, peer_id,
+                     f"💍 {proposer_name} делает предложение {target_name}!\n\n"
+                     f"⬇️ Нажмите на кнопку ниже, чтобы принять или отклонить",
+                     keyboard=keyboard)
+        increment_metric("marriage_proposals")
+        return
+
+    # КУСЬ — ответ на сообщение со словом "кусь"
+    if text_lower in ["кусь", "кус"] and reply_msg:
+        target_id = reply_msg.get('from_id')
+
+        if not target_id:
+            return
+
+        proposer_name = get_plain_name(vk, from_id)
+        target_name = get_plain_name(vk, target_id)
+
+        phrases = [
+            f"😽 {proposer_name} нежно кусает {target_name}!",
+            f"🦷 {proposer_name} делает кусь {target_name}!",
+            f"💖 {proposer_name} игриво кусает {target_name} за щёчку!",
+            f"🐾 {proposer_name} цапает {target_name}!",
+            f"🥰 {proposer_name} делает милый кусь {target_name}!",
+            f"🦊 {proposer_name} по-лисьи кусает {target_name}!",
+        ]
+        send_message(vk, peer_id, random.choice(phrases))
+        increment_metric("kisses")
+        return
 
     # ==========================================
     # 1. Ответ игрового бота на "Статус"
@@ -153,10 +406,7 @@ async def handle_message(event, vk):
     if is_chat:
         wait_info = await db.get_and_remove_waiting_status(peer_id)
         if wait_info and (time.time() - wait_info["timestamp"]) < STATUS_WAIT_TIMEOUT:
-            has_level = any(p.key == "level" and any(pat.search(text) for pat in p.patterns) for p in PROFILE_PARSERS)
-            has_stats = any(p.key in ["strength", "hp"] and any(pat.search(text) for pat in p.patterns) for p in PROFILE_PARSERS)
-
-            if has_level and has_stats:
+            if has_level_in_text(text) and has_stats_in_text(text):
                 time_match = re.search(r'(\d{2}\.\d{2}\.\d{4}\s+\d{2}:\d{2})', text)
                 status_time_str = time_match.group(1) if time_match else ""
                 current_time_iso = datetime.now().isoformat()
@@ -173,9 +423,13 @@ async def handle_message(event, vk):
                     else:
                         eligible = check_class_eligibility(new_profile, status_time_str)
                         race = str(new_profile.get("race", "")).strip()
+                        class_name = str(new_profile.get("class_name", "")).strip()
                         resp = f"📋 Профиль сохранён!\n🧬 Раса: {race if race else '❌ Не определена'}\n"
+                        if class_name:
+                            resp += f"⚜️ Класс: {class_name}\n"
                         resp += f"🛡 Физ. защита: {new_profile.get('phys_def', 0)} | " \
                                 f"🌟 Маг. защита: {new_profile.get('magic_def', 0)}\n"
+                        resp += f"🔮 Ядра: {new_profile.get('cores', 0)}\n"
                         if eligible:
                             resp += "\n🎭 Доступные классы:\n" + "\n".join(f"• {c}" for c in eligible)
                         else:
@@ -389,9 +643,11 @@ async def handle_message(event, vk):
                 else:
                     eligible = check_class_eligibility(np, status_time_str)
                     race = np.get("race") or "не определена"
-                    resp = f"📋 Первый профиль сохранён!\n🧬 Раса: {race}\n"
+                    class_name = np.get("class_name") or "не определён"
+                    resp = f"📋 Первый профиль сохранён!\n🧬 Раса: {race}\n⚜️ Класс: {class_name}\n"
                     resp += f"🛡 Физ. защита: {np.get('phys_def', 0)} | " \
                             f"🌟 Маг. защита: {np.get('magic_def', 0)}\n"
+                    resp += f"🔮 Ядра: {np.get('cores', 0)}\n"
                     if eligible:
                         resp += "\n🎭 Доступные классы:\n" + "\n".join(f"• {c}" for c in eligible)
                     send_message(vk, peer_id, resp)
@@ -438,11 +694,13 @@ async def handle_message(event, vk):
     is_mute_cmd = cmd in ["/mute", "/мут", "/заглушить"]
     is_unmute_cmd = cmd in ["/unmute", "/размут", "/снятьмут", "/разглушить"]
     is_myrole_cmd = cmd in ["/myrole", "/мояроль", "/мойранг"]
+    is_activity_cmd = cmd in ["/неактив", "/активность", "/activity"]
+    is_marriages_cmd = cmd in ["/браки", "/marriages"]
 
     # Команды сетов
     is_set_phys_cmd = cmd in ["/сетфиз", "/сетфизический", "/setphys"]
     is_set_mp_cmd = cmd in ["/сетмп", "/сетмана", "/setmp"]
-    is_set_hp_cmd = cmd in ["/сехп", "/сетздоровье", "/sethp"]
+    is_set_hp_cmd = cmd in ["/сетхп", "/сетздоровье", "/sethp"]
     is_set_magic_cmd = cmd in ["/сетмаг", "/сетмагический", "/setmagic"]
     is_set_st_cmd = cmd in ["/сетст", "/сетстамина", "/setst"]
     is_set_def_cmd = cmd in ["/сетдеф", "/сетзащита", "/setdef"]
@@ -459,6 +717,10 @@ async def handle_message(event, vk):
     is_accept_cmd = cmd in ["/принять", "/accept"]
     is_transfer_cmd = cmd in ["/передать", "/transfer"]
     is_pay_cmd = cmd in ["/оплатить", "/pay"]
+
+    # Уведомления
+    is_scheduler_status_cmd = cmd in ["/статус_уведомлений", "/scheduler", "/уведомления"]
+    is_test_notification_cmd = cmd in ["/тест_уведомление", "/test_notification"]
 
     is_help_cmd = cmd in ["/help", "/помощь", "/справка"]
     is_start_cmd = cmd in ["/start", "/старт", "/начать"]
@@ -631,6 +893,7 @@ async def handle_message(event, vk):
         ru_role = ROLE_NAMES_RU.get(user_role, user_role)
         send_message(vk, peer_id, f"🎖 Ваш ранг в гильдии: {ru_role}")
 
+    # ========== МУТ ==========
     elif is_mute_cmd:
         if not is_chat:
             send_message(vk, peer_id, "❌ Мут работает только в беседах")
@@ -681,8 +944,8 @@ async def handle_message(event, vk):
             vk.messages.ban(
                 peer_id=peer_id,
                 owner_id=target_id,
-                reason=reason if reason else "Нарушение правил",
-                end_date=end_date
+                end_date=end_date,
+                reason=reason if reason else "Нарушение правил"
             )
 
             reason_text = f"\n📄 Причина: {reason}" if reason else ""
@@ -692,14 +955,37 @@ async def handle_message(event, vk):
             increment_metric("users_muted")
 
         except Exception as e:
-            logger.error(f"Ошибка мута: {e}")
-            if "already banned" in str(e).lower():
-                send_message(vk, peer_id, "❌ Пользователь уже заглушен")
-            else:
-                send_message(vk, peer_id,
-                             f"❌ Ошибка мута: {e}\n\n"
-                             "Убедитесь, что бот — администратор беседы с правом управления участниками")
+            logger.error(f"Ошибка мута: {e}", exc_info=True)
+            error_str = str(e).lower()
 
+            if "reason" in error_str or "invalid" in error_str:
+                try:
+                    vk.messages.ban(
+                        peer_id=peer_id,
+                        owner_id=target_id,
+                        end_date=end_date,
+                        reason=0
+                    )
+                    send_message(vk, peer_id,
+                                 f"🔇 Пользователь {get_display_name(vk, target_id)} заглушен "
+                                 f"на {format_duration(DEFAULT_MUTE_DURATION)}")
+                    increment_metric("users_muted")
+                    return
+                except Exception as e2:
+                    logger.error(f"Ошибка мута (альтернатива): {e2}")
+
+            if "already" in error_str:
+                send_message(vk, peer_id, "❌ Пользователь уже заглушен")
+            elif "access" in error_str or "permission" in error_str:
+                send_message(vk, peer_id,
+                             "❌ У бота нет прав на мут.\n\n"
+                             "Убедитесь, что:\n"
+                             "• Бот — администратор беседы\n"
+                             "• У бота включено право «Управлять участниками»")
+            else:
+                send_message(vk, peer_id, f"❌ Ошибка мута: {e}")
+
+    # ========== РАЗМУТ ==========
     elif is_unmute_cmd:
         if not is_chat:
             send_message(vk, peer_id, "❌ Размут работает только в беседах")
@@ -735,11 +1021,82 @@ async def handle_message(event, vk):
             send_message(vk, peer_id, f"🔊 Пользователь {get_display_name(vk, target_id)} разглушен")
             increment_metric("users_unmuted")
         except Exception as e:
-            logger.error(f"Ошибка размута: {e}")
-            if "not banned" in str(e).lower():
+            logger.error(f"Ошибка размута: {e}", exc_info=True)
+            error_str = str(e).lower()
+            if "not banned" in error_str or "not found" in error_str:
                 send_message(vk, peer_id, "❌ Пользователь не заглушен")
+            elif "access" in error_str or "permission" in error_str:
+                send_message(vk, peer_id,
+                             "❌ У бота нет прав на размут.\n\n"
+                             "Убедитесь, что бот — администратор беседы с правом управления участниками")
             else:
                 send_message(vk, peer_id, f"❌ Ошибка размута: {e}")
+
+    # ========== НЕАКТИВ ==========
+    elif is_activity_cmd:
+        users_data = await db.get_all_users_with_last_status()
+
+        if not users_data:
+            send_message(vk, peer_id, "📭 В базе нет пользователей, показывавших статус")
+            return
+
+        user_ids = [u['user_id'] for u in users_data]
+        user_names = {}
+
+        try:
+            batch_size = 500
+            for i in range(0, len(user_ids), batch_size):
+                batch = user_ids[i:i + batch_size]
+                users_info = vk.users.get(user_ids=batch)
+                for u in users_info:
+                    uid = u['id']
+                    user_names[uid] = f"{u['first_name']} {u['last_name']}".strip()
+        except Exception as e:
+            logger.error(f"Ошибка получения имён: {e}")
+
+        users_data.sort(key=lambda x: x['last_status'])
+
+        msg = f"📊 Активность игроков ({len(users_data)} чел.):\n\n"
+
+        for u in users_data[:50]:
+            name = user_names.get(u['user_id'], f"ID: {u['user_id']}")
+            time_ago = format_time_ago(u['last_status'])
+            msg += f"• {name} — {time_ago}\n"
+
+        if len(users_data) > 50:
+            msg += f"\n…и ещё {len(users_data) - 50} игроков"
+
+        send_message(vk, peer_id, msg)
+        increment_metric("activity_viewed")
+
+    # ========== БРАКИ (СПИСОК) ==========
+    elif is_marriages_cmd:
+        marriages = await db.get_all_active_marriages()
+        if not marriages:
+            send_message(vk, peer_id, "💍 В гильдии пока нет зарегистрированных браков.")
+            return
+
+        all_ids = set()
+        for m in marriages:
+            all_ids.add(m['user1_id'])
+            all_ids.add(m['user2_id'])
+
+        user_names = {}
+        try:
+            users_info = vk.users.get(user_ids=list(all_ids))
+            for u in users_info:
+                uid = u['id']
+                user_names[uid] = f"{u['first_name']} {u['last_name']}".strip()
+        except Exception:
+            pass
+
+        msg = "💍 Список браков гильдии:\n\n"
+        for m in marriages:
+            name1 = user_names.get(m['user1_id'], f"ID:{m['user1_id']}")
+            name2 = user_names.get(m['user2_id'], f"ID:{m['user2_id']}")
+            msg += f"• {name1} ❤️ {name2}\n  (с {m['created_at']})\n\n"
+
+        send_message(vk, peer_id, msg)
 
     # ========== СЕТЫ ==========
     elif is_set_phys_cmd:
@@ -916,7 +1273,7 @@ async def handle_message(event, vk):
         increment_metric("lots_removed")
 
     elif is_lots_cmd:
-        # Вариант 1: /лот [ID]
+        # Вариант 1: /лот [ID] — подробная информация с характеристиками
         if args and args.isdigit():
             try:
                 lot_id = int(args)
@@ -951,7 +1308,7 @@ async def handle_message(event, vk):
             except ValueError:
                 pass
 
-        # Вариант 2: /лоты @ник
+        # Вариант 2: /лоты @ник — лоты конкретного продавца
         if args and not args.lower() in ["все", "all", "чат", "рынок", "маркет"]:
             target_id, err = resolve_user_id(vk, args)
             if err:
@@ -979,8 +1336,8 @@ async def handle_message(event, vk):
                 increment_metric("seller_lots_viewed")
                 return
 
-        # Вариант 3: /лоты все
-        show_all = args.lower() in ["все", "all", "чат", "рынок", "маркет", ""]
+        # Вариант 3: /лоты все — все лоты на рынке
+        show_all = args.lower() in ["все", "all", "чат", "рынок", "маркет"]
 
         if show_all:
             lots = await db.get_all_active_lots()
@@ -1194,6 +1551,62 @@ async def handle_message(event, vk):
         else:
             send_message(vk, peer_id, f"❌ Неверный статус сделки #{deal_id} для этой команды.")
 
+    # ========== УВЕДОМЛЕНИЯ ==========
+    elif is_scheduler_status_cmd:
+        scheduler = get_scheduler()
+        if not scheduler:
+            send_message(vk, peer_id, "❌ Планировщик не инициализирован")
+            return
+
+        status = scheduler.get_status()
+
+        if not status["running"]:
+            msg = "📅 Планировщик событий: 🔴 НЕ ЗАПУЩЕН\n\n"
+            msg += "💡 Возможные причины:\n"
+            msg += "• EVENT_CHAT_ID не указан в .env\n"
+            msg += "• Бот не добавлен в указанный чат\n"
+            msg += "• ID чата неверный\n\n"
+            msg += "💡 Добавьте в .env:\nEVENT_CHAT_ID=2000000XXX"
+        else:
+            msg = f"📅 Планировщик событий: 🟢 РАБОТАЕТ\n\n"
+            msg += f"🕐 Текущее время МСК: {status['current_time_msk']} ({status['current_weekday']})\n"
+            msg += f"💬 Чат для уведомлений: {status['chat_id']}\n"
+            msg += f"📊 Всего отправлено: {status['total_sent']}\n"
+            msg += f"📋 Событий в расписании: {status['scheduled_events']}\n\n"
+
+            if status['next_event']:
+                ne = status['next_event']
+                hours = ne['minutes_until'] // 60
+                mins = ne['minutes_until'] % 60
+                msg += f"⏰ Следующее событие:\n"
+                msg += f"• {ne['name']}\n"
+                msg += f"• {ne['weekday']}, {ne['time']}\n"
+                msg += f"• Через {hours} ч. {mins} мин.\n"
+            else:
+                msg += "⏰ Следующее событие: не найдено\n"
+
+            msg += "\n💡 /тест_уведомление — отправить тестовое уведомление"
+
+        send_message(vk, peer_id, msg)
+
+    elif is_test_notification_cmd:
+        if user_role != "GuildMaster":
+            send_message(vk, peer_id, "❌ Только Глава гильдии может тестировать уведомления")
+            return
+
+        scheduler = get_scheduler()
+        if not scheduler:
+            send_message(vk, peer_id, "❌ Планировщик не инициализирован")
+            return
+
+        event_name = args.strip() if args else None
+        result = await scheduler.send_test_notification(event_name)
+
+        if result['success']:
+            send_message(vk, peer_id, result['message'])
+        else:
+            send_message(vk, peer_id, f"❌ Ошибка: {result['error']}")
+
     # ========== СПРАВКА ==========
     elif is_help_cmd:
         h = ("📖 Команды гильдии:\n"
@@ -1203,10 +1616,13 @@ async def handle_message(event, vk):
              "/роль [@ник или id] [ранг] — назначить ранг (Глава)\n"
              "/роли — посмотреть всех с ролями (Все)\n"
              "/мояроль — показать свой ранг\n"
-             "/мут — заглушить пользователя (ответьте на сообщение)\n"
-             "/мут [@ник или id] [причина] — заглушить вручную (Глава/Зам/Кардинал)\n"
-             "/размут — снять заглушение (ответьте на сообщение)\n"
-             "/размут [@ник или id] — снять заглушение вручную (Глава/Зам/Кардинал)\n\n"
+             "/мут — заглушить (ответ на сообщение)\n"
+             "/размут — снять заглушение (ответ на сообщение)\n"
+             "/неактив — активность игроков (последний статус)\n"
+             "/браки — список браков гильдии\n\n"
+             "💍 Брак и приколы:\n"
+             "• Ответьте на сообщение словом «Брак» — предложить брак\n"
+             "• Ответьте на сообщение словом «кусь» — сделать кусь\n\n"
              "🎖 Ранги: 👑 Глава → ⚔️ Зам → 📿 Кардинал → "
              "🛡️ Капитан → 🎖️ Лейтенант → 🪖 Рядовой\n\n"
              "🏰 Tower of Random:\n"
@@ -1217,20 +1633,19 @@ async def handle_message(event, vk):
              "• /сетФиз, /сетМп, /сетХп, /сетМаг, /сетСт, /сетДеф\n\n"
              "🤝 Гарант сделок:\n"
              "• /продажа [список] — выставить товары\n"
-             "• /сделка @ник предмет цена — быстрая сделка (автопринятие)\n"
+             "• /сделка @ник предмет цена — быстрая сделка\n"
              "• /лоты — мои товары\n"
              "• /лоты все — все лоты на рынке\n"
-             "• /лоты @ник — лоты конкретного продавца\n"
-             "• /лот [ID] — подробная информация о лоте\n"
+             "• /лоты @ник — лоты продавца\n"
+             "• /лот [ID] — подробная информация\n"
              "• /купить [ID] — купить лот\n"
              "• /отмена [ID] — отменить сделку\n"
-             "• /автолот [on/off] — вкл/выкл автозапись лотов из торгового чата\n"
-             "• /удалить_лот [ID] — удалить свой лот с рынка\n"
-             "• /осмотр — рейтинг пользователя (ответ на сообщение)\n"
-             "• /принять [ID] — согласиться на сделку\n"
-             "• /передать [ID] — продавец подтверждает передачу\n"
-             "• /оплатить [ID] — покупатель подтверждает оплату\n"
-             "• 💡 Перешлите сообщение от игрового бота — автоподтверждение!\n\n"
+             "• /автолот [on/off] — автозапись из торгового чата\n"
+             "• /удалить_лот [ID] — удалить свой лот\n"
+             "• /осмотр — рейтинг (ответ на сообщение)\n"
+             "• /принять [ID] — согласиться\n"
+             "• /передать [ID] — продавец подтверждает\n"
+             "• /оплатить [ID] — покупатель подтверждает\n\n"
              "💡 Все цены в ядрах 🔮")
         send_message(vk, peer_id, h)
         increment_metric("help_shown")

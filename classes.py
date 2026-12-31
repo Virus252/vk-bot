@@ -105,76 +105,68 @@ def check_class_eligibility(profile: Dict, status_time_str: str = "") -> List[st
     return eligible
 
 
-def format_diff(old_p: Dict, new_p: Dict, ts_old: str, ts_new: str) -> str:
-    try:
-        dt_old = datetime.fromisoformat(ts_old)
-        dt_new = datetime.fromisoformat(ts_new)
-    except ValueError:
-        return "⚠️ Ошибка формата времени."
-
-    delta = dt_new - dt_old
-    days, rem = delta.days, delta.seconds
-    hours, minutes = rem // 3600, (rem % 3600) // 60
-
-    if days > 0:
-        t = f"{days} дн. {hours} ч."
-    elif hours > 0:
-        t = f"{hours} ч. {minutes} мин."
-    else:
-        t = f"{minutes} мин."
-
-    r = f"📊 Изменения профиля\n⏳ Прошло: {t}\n"
-    r += f"Было: {dt_old.strftime('%d.%m.%Y %H:%M')}\n"
-    r += f"Стало: {dt_new.strftime('%d.%m.%Y %H:%M')}\n\n"
+def format_diff(old_p: Dict, new_p: Dict, old_ts: str, new_ts: str) -> str: 
+    def fmt_exp(val_kk):
+        val_abs = val_kk * 1000000  # переводим кк в абсолютные числа
+        if val_abs >= 1000000:
+            return f"{val_kk:.2f}кк"
+        elif val_abs >= 1000:
+            return f"{val_abs/1000:.1f}к"
+        else:
+            return f"{int(val_abs)}"
 
     ch = []
+    
+    # Уровень
+    if new_p.get("level") != old_p.get("level"):
+        ch.append(f"⭐ Уровень: {old_p.get('level', 0)} → {new_p.get('level', 0)}")
 
-    def format_number_with_suffix(val):
-        if val == 0:
-            return None
-        sign = '+' if val > 0 else ''
-        abs_val = abs(val)
-        if abs_val >= 1000000:
-            return f"{sign}{val / 1000000:.2f}кк"
-        elif abs_val >= 1000:
-            return f"{sign}{val / 1000:.1f}к"
-        else:
-            return f"{sign}{int(round(val))}"
-
-    def check_change(key, label, threshold=0.001):
-        old_val = old_p.get(key, 0) or 0
-        new_val = new_p.get(key, 0) or 0
-        d = new_val - old_val
-        if abs(d) <= threshold:
-            return
-        formatted_val = format_number_with_suffix(d)
-        if formatted_val:
-            ch.append(f"{label}: {formatted_val}")
-
-    # Опыт
+    # Опыт (с новым форматированием)
     diff_exp_kk = (new_p.get("exp_current", 0) or 0) - (old_p.get("exp_current", 0) or 0)
     if abs(diff_exp_kk) > 0.0001:
-        diff_exp_absolute = diff_exp_kk * 1000000
-        sign = '+' if diff_exp_absolute > 0 else ''
-        abs_val = abs(diff_exp_absolute)
-        if abs_val >= 1000000:
-            exp_str = f"{sign}{diff_exp_absolute / 1000000:.2f}кк"
-        elif abs_val >= 1000:
-            exp_str = f"{sign}{diff_exp_absolute / 1000:.1f}к"
-        else:
-            exp_str = f"{sign}{int(round(diff_exp_absolute))}"
-        ch.append(f"⭐ Опыт: {exp_str}")
+        current_str = fmt_exp(new_p.get("exp_current", 0))
+        max_str = fmt_exp(new_p.get("exp_max", 0))
+        ch.append(f"✨ Опыт: {current_str}/{max_str}")
 
-    # Все статы, ВКЛЮЧАЯ ФИЗ И МАГ ЗАЩИТУ
-    for key, label in [
-        ("hp", "❤ HP"), ("mana", "💙 Мана"), ("stamina", "🤍 Стамина"),
-        ("strength", "💪 Сила"), ("intelligence", "🎓 Инт"), ("agility", "🌀 Ловк"),
-        ("luck", "🍀 Удача"), ("speed", "⚡ Скор"), ("cores", "🔮 Ядра"),
-        ("rnd", "🪙 RND"), ("research_points", "🔬 Иссл."), ("upgrades", "⚡ Апгр"),
-        ("deaths", "💀 Смерти"), ("kills", "⚔️ Убийства"),
-        ("phys_def", "🛡 Физ. защита"), ("magic_def", "🌟 Маг. защита")
-    ]:
-        check_change(key, label)
+    # Ядра
+    diff_cores = (new_p.get("cores", 0) or 0) - (old_p.get("cores", 0) or 0)
+    if diff_cores != 0:
+        sign = "+" if diff_cores > 0 else ""
+        ch.append(f"🔮 Ядра: {sign}{diff_cores}")
+
+    # Статы
+    stats_map = {
+        "strength": ("💪 Сила", "str"),
+        "intelligence": ("🎓 Инт", "int"),
+        "agility": ("🌀 Лов", "agi"),
+        "luck": ("🍀 Удача", "luck"),
+        "speed": ("🏃 Скор", "spd"),
+        "hp": ("❤ ХП", "hp"),
+        "mana": ("💙 МП", "mp"),
+        "stamina": ("🤍 СТ", "st")
+    }
+
+    for key, (name, _) in stats_map.items():
+        new_val = new_p.get(key, 0) or 0
+        old_val = old_p.get(key, 0) or 0
+        if new_val != old_val:
+            diff = new_val - old_val
+            sign = "+" if diff > 0 else ""
+            ch.append(f"{name}: {sign}{diff}")
+
+    # Защита
+    for key, name in [("phys_def", "🛡 Физ. защита"), ("magic_def", "🌟 Маг. защита")]:
+        new_val = new_p.get(key, 0) or 0
+        old_val = old_p.get(key, 0) or 0
+        if new_val != old_val:
+            diff = new_val - old_val
+            sign = "+" if diff > 0 else ""
+            ch.append(f"{name}: {sign}{diff}")
+
+    if not ch:
+        return "📋 Профиль обновлён, но значимых изменений не обнаружено."
+
+    return "\n".join(ch)
 
     def check_damage_change(min_key, max_key, single_key, label):
         old_min = old_p.get(min_key, 0) or 0
@@ -182,7 +174,6 @@ def format_diff(old_p: Dict, new_p: Dict, ts_old: str, ts_new: str) -> str:
         old_max = old_p.get(max_key, 0) or 0
         new_max = new_p.get(max_key, 0) or 0
 
-        # Если есть диапазон min/max
         if (old_min or old_max or new_min or new_max) and (old_min != old_max or new_min != new_max):
             d_min = new_min - old_min
             d_max = new_max - old_max
@@ -197,7 +188,6 @@ def format_diff(old_p: Dict, new_p: Dict, ts_old: str, ts_new: str) -> str:
                 f_max = format_number_with_suffix(d_max) or "+0"
                 ch.append(f"{label}: {f_min}..{f_max}")
         else:
-            # Одиночное значение (phys_dmg / mag_dmg или равные min==max)
             val_old = old_p.get(single_key) or old_max or old_min or 0
             val_new = new_p.get(single_key) or new_max or new_min or 0
             d = val_new - val_old
@@ -244,84 +234,91 @@ def format_diff(old_p: Dict, new_p: Dict, ts_old: str, ts_new: str) -> str:
     return r
 
 
-def format_tower_report(s: Dict, user_profile: Dict = None) -> str:
-    has = any([
-        s.get("stone"), s.get("sharpening_stone"), s.get("wood"),
-        s.get("strength"), s.get("agility"), s.get("intelligence"),
-        s.get("gold_items"), s.get("red_items"), s.get("black_items"),
-        s.get("gear_items"), s.get("diamond_items"),
-        s.get("limits"), s.get("op_points"),
-        s.get("cores_opened")
-    ])
-
-    if not has:
+def format_tower_report(stats: Dict, user_profile: Dict = None) -> str:
+    """Форматирование отчёта по Башне"""
+    if not stats or stats.get("messages_count", 0) == 0:
         return ""
 
-    r = f"🏰 Отчёт по Башне\n📨 Сообщений: {s['messages_count']}\n\n"
+    lines = ["🏰 📊 Отчёт по Башне\n"]
 
-    # Вскрытые ядра
-    if s.get("cores_opened"):
-        r += f"🔮 Вскрыто ядер: {s['cores_opened']}\n\n"
+    # === Предметы ===
+    items_parts = []
+    item_labels = [
+        ("white_items", "⚪ Белые"),
+        ("green_items", "🟢 Зелёные"),
+        ("blue_items", "🔵 Синие"),
+        ("purple_items", "🟣 Фиолетовые"),
+        ("gold_items", "🟡 Легендарные"),
+        ("red_items", "🔴 Мифические"),
+        ("black_items", "⚫ Проклятые"),
+        ("gear_items", "⚙️ Моды"),
+        ("diamond_items", "💠 Сетовые"),
+    ]
+    
+    for key, label in item_labels:
+        count = stats.get(key, 0)
+        if count > 0:
+            items_parts.append(f"{label}: {count}")
 
-    items = []
-    if s.get("gold_items"): items.append(f"🟡 Легендарные: {s['gold_items']}")
-    if s.get("red_items"): items.append(f"🔴 Мифические: {s['red_items']}")
-    if s.get("black_items"): items.append(f"⚫ Проклятые: {s['black_items']}")
-    if s.get("gear_items"): items.append(f"⚙️ Моды: {s['gear_items']}")
-    if s.get("diamond_items"): items.append(f"💠 Сет: {s['diamond_items']}")
+    if items_parts:
+        lines.append("🎁 **Предметы:**")
+        lines.extend(f"  • {p}" for p in items_parts)
+        lines.append("")
 
-    if items:
-        r += "🎁 Предметы:\n" + "\n".join(items) + "\n\n"
+    # === Материалы ===
+    mat_parts = []
+    if stats.get("stone", 0) > 0:
+        mat_parts.append(f"🧱 Камень: {stats['stone']}")
+    if stats.get("sharpening_stone", 0) > 0:
+        mat_parts.append(f"🧿 Камень заточки: {stats['sharpening_stone']}")
+    if stats.get("wood", 0) > 0:
+        mat_parts.append(f"🪵 Древесина: {stats['wood']}")
 
-    mats = []
-    if s.get("stone"): mats.append(f"🧱 Камень: +{s['stone']}")
-    if s.get("sharpening_stone"): mats.append(f"🧿 Камень заточки: +{s['sharpening_stone']}")
-    if s.get("wood"): mats.append(f"🪵 Дерево: +{s['wood']}")
+    if mat_parts:
+        lines.append("🧱 **Материалы:**")
+        lines.extend(f"  • {p}" for p in mat_parts)
+        lines.append("")
 
-    if mats:
-        r += "🧱 Материалы:\n" + "\n".join(mats) + "\n\n"
+    # === Характеристики ===
+    char_parts = []
+    char_labels = [
+        ("strength", "💪 Сила"),
+        ("intelligence", "🎓 Интеллект"),
+        ("agility", "🌀 Ловкость"),
+    ]
+    
+    for key, label in char_labels:
+        val = stats.get(key, 0)
+        if val != 0:
+            sign = "+" if val > 0 else ""
+            char_parts.append(f"{label}: {sign}{val}")
 
-    chars = []
-    for k, l in [("strength", "💪 Сила"), ("agility", "🌀 Ловк"), ("intelligence", "🎓 Инт")]:
-        if s.get(k):
-            chars.append(f"{l}: {'+' if s[k] > 0 else ''}{s[k]}")
+    if char_parts:
+        lines.append("✨ **Изменения характеристик:**")
+        lines.extend(f"  • {p}" for p in char_parts)
+        lines.append("")
 
-    if chars:
-        r += "✨ Характеристики:\n" + "\n".join(chars) + "\n\n"
+    # === Ядра ===
+    if stats.get("cores_opened", 0) > 0:
+        lines.append(f"🔮 **Вскрыто ядер:** {stats['cores_opened']}")
+    if stats.get("cores_left", 0) > 0:
+        lines.append(f"💎 **Осталось ядер:** {stats['cores_left']}")
 
-    if s.get("op_points"):
-        r += f"🧬 Очки предела (ОП): {s['op_points']}\n"
+    # === Служебное ===
+    if stats.get("inventory_slots", 0) > 0:
+        lines.append(f"🎒 Свободных слотов: {stats['inventory_slots']}")
+    if stats.get("op_points", 0) > 0:
+        lines.append(f"🧬 Очки предела: {stats['op_points']}")
 
-    # Пределы и классы
-    if s.get("limits"):
-        if user_profile:
-            check_profile = dict(user_profile)
-            name_to_key = {
-                "Сила": "strength", "Интеллект": "intelligence", "Ловкость": "agility",
-                "Здоровье": "hp", "Мана": "mana", "Стамина": "stamina"
-            }
+    # === Пределы ===
+    if stats.get("limits"):
+        lines.append("\n📈 **Пределы:**")
+        for name, val in stats["limits"].items():
+            lines.append(f"  • {name}: {val}")
 
-            for limit_name, limit_val in s["limits"].items():
-                key = name_to_key.get(limit_name)
-                if key:
-                    check_profile[key] = limit_val
+    # === Сравнение с профилем ===
+    if user_profile:
+        lines.append("\n📊 **Сравнение с профилем:**")
+        # Можно добавить сравнение статов с сохранённым профилем
 
-            eligible_classes = check_class_eligibility(check_profile, "")
-            race = check_profile.get("race") or "Не определена"
-            speed = check_profile.get("speed", 0)
-            deaths = check_profile.get("deaths", 0)
-            phys_def = check_profile.get("phys_def", 0)
-            magic_def = check_profile.get("magic_def", 0)
-
-            r += f"\n🧬 Раса: {race} | ⚡ Скорость: {speed} | 💀 Смерти: {deaths}\n"
-            r += f"🛡 Физ. защита: {phys_def} | 🌟 Маг. защита: {magic_def}\n"
-
-            if eligible_classes:
-                r += "🎭 Доступные классы (по пределам):\n"
-                r += "\n".join(f"• {c}" for c in eligible_classes) + "\n"
-            else:
-                r += "⚠️ По текущим пределам и статам нет доступных классов.\n"
-        else:
-            r += "\n⚠️ Не удалось найти сохраненный профиль для точной проверки классов.\n"
-
-    return r
+    return "\n".join(lines)

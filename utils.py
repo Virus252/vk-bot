@@ -31,7 +31,6 @@ def validate_note_text(text: str) -> bool:
     return True
 
 
-# Исправленная регулярка для упоминаний
 RE_MENTION = re.compile(r'\[(?:club' + str(VK_GROUP_ID) + r'|[^\]]+)\]')
 RE_STATUS_CMD = re.compile(r'^статус$', re.IGNORECASE)
 

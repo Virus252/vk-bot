@@ -16,7 +16,12 @@ def parse_price(price_str: str) -> int:
 
 
 def parse_items_from_text(text: str) -> List[Dict]:
-    """Парсинг списка товаров из сообщения (исправленный парсер)"""
+    """
+    Парсинг списка товаров из сообщения (улучшенный парсер).
+    Поддерживает оба формата:
+    - С дефисом: "Меч +15 [💙1508] - 700к"
+    - Без дефиса: "Меч +15 [💙1508] 700к"
+    """
     items = []
     lines = text.strip().split('\n')
 
@@ -28,8 +33,19 @@ def parse_items_from_text(text: str) -> List[Dict]:
         # Убираем номер в начале (если есть)
         line = re.sub(r'^\d+\.\s*', '', line)
 
-        # Извлекаем цену (в конце после -)
-        price_match = re.search(r'-\s*(\d+к?\s*(?:🔮|ядер)?)\s*$', line, re.IGNORECASE)
+        # === ВАРИАНТ 1: Цена после дефиса (старый формат) ===
+        price_match = re.search(
+            r'(?:-|—|–)\s*(\d+(?:[.,]\d+)?[кk]?(?:к)?)\s*(?:🔮|ядер)?\s*$',
+            line, re.IGNORECASE
+        )
+
+        if not price_match:
+            # === ВАРИАНТ 2: Цена без дефиса (новый формат) ===
+            price_match = re.search(
+                r'\s+(\d+(?:[.,]\d+)?[кk]?(?:к)?)\s*(?:🔮|ядер)?\s*$',
+                line, re.IGNORECASE
+            )
+
         if not price_match:
             continue
 
@@ -40,26 +56,32 @@ def parse_items_from_text(text: str) -> List[Dict]:
             continue
 
         # Убираем цену из строки
-        line = line[:price_match.start()].strip()
+        item_part = line[:price_match.start()].strip()
+
+        # Убираем разделитель (дефис/тире), если он остался
+        item_part = re.sub(r'\s*(?:-|—|–)\s*$', '', item_part).strip()
+
+        if not item_part:
+            continue
 
         # Извлекаем статы в квадратных скобках
-        stats_match = re.search(r'(\[.*?\])', line)
+        stats_match = re.search(r'(\[.*?\])', item_part)
         stats = stats_match.group(1) if stats_match else ""
 
         # Убираем статы из строки
         if stats_match:
-            line = line[:stats_match.start()].strip()
+            item_part = item_part[:stats_match.start()].strip()
 
         # Извлекаем уровень улучшения (+15)
-        level_match = re.search(r'(\+\d+)', line)
+        level_match = re.search(r'(\+\d+)', item_part)
         level = level_match.group(1) if level_match else ""
 
         # Убираем уровень из строки
         if level_match:
-            line = line[:level_match.start()].strip()
+            item_part = item_part[:level_match.start()].strip()
 
         # Оставшееся — название предмета
-        name = line.strip()
+        name = item_part.strip()
 
         if name and price > 0:
             items.append({
@@ -259,11 +281,7 @@ def is_sale_message(text: str) -> Dict:
     """
     Определяет, является ли сообщение предложением о продаже.
     Возвращает dict с данными лота или None.
-    
-    Критерии (нужны 2 из 3):
-    - Эмодзи предмета
-    - Уровень (+N)
-    - Цена (число + 🔮/ядер/к)
+    Поддерживает оба формата: с дефисом и без.
     """
     text = text.strip()
     if not text or len(text) < 5:
@@ -283,7 +301,7 @@ def is_sale_message(text: str) -> Dict:
     if indicators < 2:
         return None
 
-    # Пробуем распарсить как обычный лот
+    # Пробуем распарсить как обычный лот (с дефисом или без)
     items = parse_items_from_text(text)
     if items:
         return items[0]
@@ -294,7 +312,7 @@ def is_sale_message(text: str) -> Dict:
         r'(?:\s+(\+\d+))?'
         r'(?:\s*(\[.*?\]))?'
         r'\s*(?:-|—|–)?\s*'
-        r'(\d+к?\s*(?:🔮|ядер)?)\s*$',
+        r'(\d+(?:[.,]\d+)?[кk]?(?:к)?)\s*(?:🔮|ядер)?\s*$',
         text, re.IGNORECASE
     )
 

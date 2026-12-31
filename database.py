@@ -5,7 +5,7 @@ import os
 import shutil
 import json
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Union
 from config import (DB_PATH, BACKUP_INTERVAL_HOURS, MAX_GLOBAL_NOTES,
                     MAX_NOTE_LENGTH, STATUS_WAIT_TIMEOUT)
@@ -111,6 +111,28 @@ class Database:
                 )
             """)
 
+            # Таблица предложений брака
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS marriage_proposals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    proposer_id INTEGER NOT NULL,
+                    target_id INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TEXT NOT NULL
+                )
+            """)
+
+            # Таблица активных браков
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS marriages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user1_id INTEGER NOT NULL,
+                    user2_id INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active'
+                )
+            """)
+
             await db.commit()
             await self._migrate_notes(db)
 
@@ -152,6 +174,9 @@ class Database:
             logger.error(f"Ошибка миграции заметок: {e}")
             await db.rollback()
 
+    # ==========================================
+    # БЭКАПЫ
+    # ==========================================
     async def start_backup_scheduler(self):
         self._backup_task = asyncio.create_task(self._backup_loop())
         logger.info(f"💾 Планировщик бэкапов запущен (интервал: {self.backup_interval}с)")
@@ -184,7 +209,9 @@ class Database:
         except Exception as e:
             logger.error(f"Ошибка создания бэкапа: {e}")
 
-
+    # ==========================================
+    # РОЛИ
+    # ==========================================
     async def get_user_role(self, user_id: int) -> str:
         async with aiosqlite.connect(self.db_path) as db:
             cursor = await db.execute(
@@ -209,7 +236,9 @@ class Database:
             rows = await cursor.fetchall()
             return [{"user_id": r[0], "role": r[1]} for r in rows]
 
-
+    # ==========================================
+    # ОБЩИЕ ЗАМЕТКИ
+    # ==========================================
     async def add_note_global(self, author_id: int, text: str, role: str) -> Union[Dict, str, None]:
         if len(text) > MAX_NOTE_LENGTH:
             return None
@@ -256,7 +285,9 @@ class Database:
             await db.commit()
             return cursor.rowcount > 0
 
-
+    # ==========================================
+    # ПРОФИЛИ
+    # ==========================================
     async def save_profile_snapshot(self, user_id: int, data: Dict, timestamp: str):
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute(
@@ -283,7 +314,9 @@ class Database:
             rows = await cursor.fetchall()
             return [{"data": json.loads(r[0]), "timestamp": r[1]} for r in rows]
 
-
+    # ==========================================
+    # ОЖИДАНИЕ СТАТУСА
+    # ==========================================
     async def add_waiting_status(self, peer_id: int, user_id: int):
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute(
@@ -312,7 +345,9 @@ class Database:
             )
             await db.commit()
 
-
+    # ==========================================
+    # ГАРАНТ: ЛОТЫ
+    # ==========================================
     async def create_lot(self, seller_id: int, item_name: str, item_level: str,
                          item_stats: str, price: int) -> int:
         async with aiosqlite.connect(self.db_path) as db:
@@ -424,7 +459,9 @@ class Database:
 
             return {"success": True, "lot": lot}
 
-
+    # ==========================================
+    # ГАРАНТ: СДЕЛКИ
+    # ==========================================
     async def create_deal(self, seller_id: int, buyer_id: int) -> int:
         async with aiosqlite.connect(self.db_path) as db:
             cursor = await db.execute(
@@ -550,7 +587,9 @@ class Database:
 
             return {"success": True, "deal": deal}
 
-
+    # ==========================================
+    # ГАРАНТ: РЕЙТИНГИ
+    # ==========================================
     async def get_user_rating(self, user_id: int) -> Dict:
         async with aiosqlite.connect(self.db_path) as db:
             cursor = await db.execute(
@@ -580,6 +619,9 @@ class Database:
             )
             await db.commit()
 
+    # ==========================================
+    # АВТОЛОТ (настройки пользователей)
+    # ==========================================
     async def get_user_autolot_setting(self, user_id: int) -> bool:
         """Получение настройки автолота для пользователя (по умолчанию True)"""
         async with aiosqlite.connect(self.db_path) as db:
@@ -599,6 +641,118 @@ class Database:
             )
             await db.commit()
 
+    # ==========================================
+    # БРАК
+    # ==========================================
+    async def create_marriage_proposal(self, proposer_id: int, target_id: int) -> int:
+        """Создание предложения брака. Возвращает ID предложения."""
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                """INSERT INTO marriage_proposals (proposer_id, target_id, status, created_at)
+                   VALUES (?, ?, 'pending', datetime('now', 'localtime'))""",
+                (proposer_id, target_id)
+            )
+            await db.commit()
+            return cursor.lastrowid
+
+    async def get_marriage_proposal(self, proposal_id: int) -> Optional[Dict]:
+        """Получение предложения брака по ID"""
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                "SELECT id, proposer_id, target_id, status FROM marriage_proposals WHERE id = ?",
+                (proposal_id,)
+            )
+            row = await cursor.fetchone()
+            if row:
+                return {"id": row[0], "proposer_id": row[1], "target_id": row[2], "status": row[3]}
+            return None
+
+    async def update_proposal_status(self, proposal_id: int, status: str):
+        """Обновление статуса предложения (accepted/rejected)"""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "UPDATE marriage_proposals SET status = ? WHERE id = ?",
+                (status, proposal_id)
+            )
+            await db.commit()
+
+    async def create_marriage(self, user1_id: int, user2_id: int) -> bool:
+        """Создание брака. Возвращает True если успешно."""
+        async with aiosqlite.connect(self.db_path) as db:
+            # Проверяем, нет ли уже активных браков
+            for uid in [user1_id, user2_id]:
+                cursor = await db.execute(
+                    "SELECT id FROM marriages WHERE (user1_id = ? OR user2_id = ?) AND status = 'active'",
+                    (uid, uid)
+                )
+                if await cursor.fetchone():
+                    return False
+
+            created_at = datetime.now().strftime("%d.%m.%Y %H:%M")
+            await db.execute(
+                "INSERT INTO marriages (user1_id, user2_id, created_at, status) VALUES (?, ?, ?, 'active')",
+                (user1_id, user2_id, created_at)
+            )
+            await db.commit()
+            return True
+
+    async def get_user_marriage(self, user_id: int) -> Optional[Dict]:
+        """Получение информации о браке пользователя"""
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                """SELECT id, user1_id, user2_id, created_at 
+                   FROM marriages 
+                   WHERE (user1_id = ? OR user2_id = ?) AND status = 'active'""",
+                (user_id, user_id)
+            )
+            row = await cursor.fetchone()
+            if row:
+                partner_id = row[2] if row[1] == user_id else row[1]
+                return {"id": row[0], "partner_id": partner_id, "created_at": row[3]}
+            return None
+
+    async def get_all_active_marriages(self) -> List[Dict]:
+        """Получение списка всех активных браков"""
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                "SELECT id, user1_id, user2_id, created_at FROM marriages WHERE status = 'active'"
+            )
+            rows = await cursor.fetchall()
+            return [
+                {"id": r[0], "user1_id": r[1], "user2_id": r[2], "created_at": r[3]}
+                for r in rows
+            ]
+
+    # ==========================================
+    # НЕАКТИВ (последний статус)
+    # ==========================================
+    async def get_user_last_status_date(self, user_id: int) -> Optional[str]:
+        """Получение даты последнего показа статуса пользователем (ISO формат)"""
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                """SELECT timestamp FROM profiles 
+                   WHERE user_id = ? 
+                   ORDER BY timestamp DESC LIMIT 1""",
+                (user_id,)
+            )
+            row = await cursor.fetchone()
+            return row[0] if row else None
+
+    async def get_all_users_with_last_status(self) -> List[Dict]:
+        """Получение всех пользователей с датой последнего статуса"""
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                """SELECT user_id, MAX(timestamp) as last_ts 
+                   FROM profiles 
+                   GROUP BY user_id 
+                   ORDER BY last_ts DESC"""
+            )
+            rows = await cursor.fetchall()
+            return [{"user_id": r[0], "last_status": r[1]} for r in rows]
+
+    # ==========================================
+    # ЗАКРЫТИЕ БД
+    # ==========================================
     async def close(self):
         if self._backup_task:
             self._backup_task.cancel()

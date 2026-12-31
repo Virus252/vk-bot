@@ -7,7 +7,7 @@ import time
 import asyncio
 from config import VK_TOKEN, VK_GROUP_ID
 from database import db
-from handlers import handle_message
+from handlers import handle_message, handle_callback
 from scheduler import init_scheduler
 
 logging.basicConfig(
@@ -45,11 +45,13 @@ signal.signal(signal.SIGTERM, graceful_shutdown)
 
 
 async def main():
+    event_scheduler = None
     try:
         await db.init()
         await db.start_backup_scheduler()
+        # Автоочистка отключена — метод не реализован в текущей версии database.py
+        # await db.start_cleanup_scheduler()
 
-        # Запуск планировщика событий
         event_scheduler = init_scheduler(vk)
         await event_scheduler.start()
 
@@ -58,11 +60,13 @@ async def main():
         while True:
             try:
                 for event in longpoll.listen():
-                    if event.type == VkBotEventType.MESSAGE_NEW:
-                        try:
+                    try:
+                        if event.type == VkBotEventType.MESSAGE_NEW:
                             await handle_message(event, vk)
-                        except Exception as e:
-                            logger.error(f"⚠️ Ошибка обработки сообщения: {e}", exc_info=True)
+                        elif event.type == VkBotEventType.MESSAGE_EVENT:
+                            await handle_callback(event, vk)
+                    except Exception as e:
+                        logger.error(f"⚠️ Ошибка обработки события: {e}", exc_info=True)
             except Exception as e:
                 logger.error(f"⚠️ Ошибка LongPoll: {e}. Переподключение через 5с...")
                 await asyncio.sleep(5)
@@ -70,7 +74,7 @@ async def main():
         logger.critical(f"❌ Критическая ошибка: {e}", exc_info=True)
         sys.exit(1)
     finally:
-        if 'event_scheduler' in locals():
+        if event_scheduler:
             await event_scheduler.stop()
         await db.close()
 
